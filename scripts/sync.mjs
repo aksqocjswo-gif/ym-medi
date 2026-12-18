@@ -38,6 +38,8 @@ function apiErr(t) {
   if (/SERVICE_ACCESS_DENIED/i.test(t)) return new ApiError('이 API에 활용신청이 되어 있지 않습니다', true);
   if (/DEADLINE_HAS_EXPIRED/i.test(t)) return new ApiError('인증키 사용 기간이 끝났습니다', true);
   if (/NO_OPENAPI_SERVICE|<!doctype html|<html/i.test(t)) return new ApiError('NO_SERVICE');
+  const mx = t.match(/numOfRows\s*maximum\s*is\s*=?\s*\[?\s*(\d+)/i);
+  if (mx) { const e = new ApiError('MAXROWS'); e.max = +mx[1]; return e; }
   if (/ResourceLimit|SERVICETIMEOUT|<resultCode>99</i.test(t)) return new ApiError('BUSY');
   return null;
 }
@@ -74,31 +76,39 @@ async function call(url, params) {
       const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 40e3);
       const r = await fetch(url + '?' + qs, { signal: ac.signal }); clearTimeout(tm); calls++;
       const text = await r.text();
-      return parse(text);
+      try { return parse(text); } catch (e) { if (!e.fatal && !['NO_SERVICE', 'MAXROWS', 'BUSY'].includes(e.message)) e.message += ' | 응답: ' + text.replace(/\s+/g, ' ').slice(0, 200); else e.raw = text.replace(/\s+/g, ' ').slice(0, 200); throw e; }
     } catch (e) {
-      last = e; if (e.fatal || e.message === 'NO_SERVICE') throw e;
+      last = e; if (e.fatal || e.message === 'NO_SERVICE' || e.message === 'MAXROWS') throw e;
+      if (t === 0) log('    재시도:', e.message.slice(0, 160));
       await sleep([500, 1500, 3000, 6000, 10000][t]);
     }
   }
   throw last;
 }
-async function discover(base, ops, probe, needRows) {
-  for (const op of ops) {
-    try { const r = await call(base + op, probe); if (!needRows || r.total > 0 || r.items.length) { log('  주소:', base + op); return base + op; } }
-    catch (e) { if (e.fatal) throw e; }
+async function discover(base, ops, probes, needRows) {
+  if (!Array.isArray(probes)) probes = [probes];
+  for (const op of ops) for (const probe of probes) {
+    try { const r = await call(base + op, probe); if (!needRows || r.total > 0 || r.items.length) { log('  주소:', base + op, '· 방식:', Object.keys(probe).join(',')); return { url: base + op, probe }; } log(`    ${op}: 결과 0건`); }
+    catch (e) { if (e.fatal) throw e; log(`    ${op} 실패: ${e.message}${e.raw ? ' | 응답: ' + e.raw : ''}`); }
   }
   throw new Error('API 주소를 찾지 못했습니다: ' + base);
 }
 // 한 조건으로 전부 받기. 서버가 허용하는 페이지 크기를 알아서 맞춥니다.
-async function pullAll(url, keyName, filter, label, conc = 6, cap = Infinity) {
-  const first = await call(url, { [keyName]: KEY, pageNo: 1, numOfRows: 1000, type: 'json', _type: 'json', ...filter });
-  const size = first.items.length >= Math.min(1000, first.total) ? 1000 : Math.max(first.items.length, 1);
+const MAXSIZE = {};
+async function pullAll(api, keyName, filter, label, conc = 6, cap = Infinity) {
+  const { url, extra } = api;
+  let want = MAXSIZE[url] || 1000, first;
+  for (;;) {
+    try { first = await call(url, { [keyName]: KEY, pageNo: 1, numOfRows: want, ...extra, ...filter }); break; }
+    catch (e) { if (e.message === 'MAXROWS' && e.max && e.max < want) { want = MAXSIZE[url] = e.max; log(`  한 번에 최대 ${want}건으로 받습니다`); continue; } throw e; }
+  }
+  const size = first.items.length >= Math.min(want, first.total) ? want : Math.max(first.items.length, 1);
   const pages = Math.min(Math.ceil(first.total / size), Math.ceil(cap / size));
   const out = [...first.items]; let done = 1;
   if (pages > 1) {
     const rest = await pmap([...Array(pages - 1).keys()].map((i) => i + 2), conc, async (pg) => {
       if (timeLeft() < 10 * 60e3) return [];
-      const r = await call(url, { [keyName]: KEY, pageNo: pg, numOfRows: size, type: 'json', _type: 'json', ...filter });
+      const r = await call(url, { [keyName]: KEY, pageNo: pg, numOfRows: size, ...extra, ...filter });
       if (++done % 50 === 0) log(`  ${label}: ${done}/${pages} 페이지`);
       return r.items;
     });
@@ -113,15 +123,16 @@ const valOf = (o, re) => { const k = Object.keys(o).find((k) => re.test(k)); ret
 // ---------- 1. 식약처 의료기기 품목허가 (전 품목) ----------
 async function syncCatalog() {
   const base = API_BASE + '/1471000/MdlpPrdlstPrmisnInfoService06/';
-  const url = process.env.MFDS_URL || await discover(base,
-    ['getMdlpPrdlstPrmisnList06', 'getMdlpPrdlstPrmisnList05', 'getMdlpPrdlstPrmisnList04', 'getMdlpPrdlstPrmisnList03', 'getMdlpPrdlstPrmisnList02', 'getMdlpPrdlstPrmisnList01', 'getMdlpPrdlstPrmisnList', 'getMdlpPrdlstPrmisnInq06'],
+  const d = await discover(base,
+    ['getMdlpPrdlstPrmisnList05', 'getMdlpPrdlstPrmisnList06', 'getMdlpPrdlstPrmisnList04', 'getMdlpPrdlstPrmisnList03', 'getMdlpPrdlstPrmisnList02', 'getMdlpPrdlstPrmisnList01', 'getMdlpPrdlstPrmisnList', 'getMdlpPrdlstPrmisnInq06'],
     { serviceKey: KEY, pageNo: 1, numOfRows: 1, type: 'json', prduct: '수액' }, true);
-  let { total, items } = await pullAll(url, 'serviceKey', {}, '식약처 품목');
+  const api = { url: d.url, extra: { type: 'json' } };
+  let { total, items } = await pullAll(api, 'serviceKey', {}, '식약처 품목');
   if (total < 1000) { // 조건 없이 안 되면 허가 연도별로
     log('  조건 없는 전체 조회가 안 되어 허가 연도별로 받습니다');
     items = []; total = 0;
     for (let y = new Date().getFullYear(); y >= 1950 && timeLeft() > 20 * 60e3; y--) {
-      const r = await pullAll(url, 'serviceKey', { prmisnDt: String(y) }, y + '년'); total += r.total; items.push(...r.items);
+      const r = await pullAll(api, 'serviceKey', { prmisnDt: String(y) }, y + '년'); total += r.total; items.push(...r.items);
     }
   }
   const seen = new Set(); const rows = []; let gone = 0;
@@ -149,8 +160,14 @@ function mapHira(it) {
 }
 async function syncHira() {
   const base = API_BASE + '/B551182/mcatInfoService1.2/';
-  const url = process.env.HIRA_URL || await discover(base, ['getPaymentNonPaymentList1.2', 'getPaymentNonPaymentList'], { ServiceKey: KEY, pageNo: 1, numOfRows: 1, _type: 'json' }, false);
-  const { total, items } = await pullAll(url, 'ServiceKey', {}, '심평원 치료재료', 4);
+  const d = await discover(base, ['getPaymentNonPaymentList1.2', 'getPaymentNonPaymentList'], [
+    { ServiceKey: KEY, pageNo: 1, numOfRows: 1 },
+    { serviceKey: KEY, pageNo: 1, numOfRows: 1 },
+    { ServiceKey: KEY, pageNo: 1, numOfRows: 1, mcatCd: 'K3100105' },
+    { ServiceKey: KEY, pageNo: 1, numOfRows: 1, _type: 'json' }], false);
+  const keyName = 'serviceKey' in d.probe ? 'serviceKey' : 'ServiceKey';
+  const api = { url: d.url, extra: d.probe._type ? { _type: 'json' } : {} };
+  const { total, items } = await pullAll(api, keyName, {}, '심평원 치료재료', 4);
   if (items[0]) log('  심평원 항목 예:', JSON.stringify(items[0]).slice(0, 400));
   const map = new Map();
   for (const it of items) { const r = mapHira(it); if (r[0]) map.set(r[0], r); }
@@ -164,9 +181,10 @@ const U = { permit: /PRMISN_NO|PRMSN_NO|ITEM_NO|PRDLST_PRMISN|PERMIT/i, model: /
 const ediOf = (x) => { const k = Object.keys(x).find((k) => U.edi.test(k) && !/YN$/i.test(k)); return k ? String(x[k] ?? '').trim().toUpperCase() : ''; };
 async function syncUdi(catalog) {
   const base = API_BASE + '/1471000/MdvUdiInfoService/';
-  const url = process.env.UDI_URL || await discover(base,
-    ['getMdvUdiInfoInq', 'getMdvUdiInfoList', 'getMdvUdiInfoInq01', 'getMdvUdiInfoList01', 'getMdvUdiInfo', 'getMdvUdiEdiInfoInq', 'getMdvUdiEdiInfoList', 'getMdvUdiInfoInq02', 'getMdvUdiInfoList02'],
+  const d = await discover(base,
+    ['getMdvUdiInfo', 'getMdvUdiInfoInq', 'getMdvUdiInfoList', 'getMdvUdiInfoInq01', 'getMdvUdiInfoList01', 'getMdvUdiEdiInfoInq', 'getMdvUdiEdiInfoList', 'getMdvUdiInfoInq02', 'getMdvUdiInfoList02'],
     { serviceKey: KEY, pageNo: 1, numOfRows: 1, type: 'json', PRDLST_NM: '수액세트' }, true);
+  const api = { url: d.url, extra: { type: 'json' } };
   const map = {}; let n = 0, withEdi = 0;
   const add = (x) => {
     n++; const edi = ediOf(x); if (!edi || edi === 'N' || edi === 'Y') return;
@@ -174,13 +192,13 @@ async function syncUdi(catalog) {
     const arr = map[p] || (map[p] = []); const model = valOf(x, U.model);
     if (arr.length < 60 && !arr.some((a) => a[1] === edi && a[0] === model)) arr.push([model, edi]);
   };
-  let r = await pullAll(url, 'serviceKey', {}, 'UDI/EDI', 8);
+  let r = await pullAll(api, 'serviceKey', {}, 'UDI/EDI', 8);
   if (r.items[0]) log('  UDI 항목 예:', JSON.stringify(r.items[0]).slice(0, 400));
   if (r.total > 1000) r.items.forEach(add);
   else { // 전체 조회가 안 되면 식약처 품목명별로
     log('  UDI 전체 조회가 안 되어 품목명별로 받습니다');
     const names = [...new Set(catalog.rows.map((x) => x[1]))];
-    await pmap(names, 4, async (nm) => { if (timeLeft() < 15 * 60e3) return; try { (await pullAll(url, 'serviceKey', { PRDLST_NM: nm }, nm, 2, 20000)).items.forEach(add); } catch (e) { if (e.fatal) throw e; } });
+    await pmap(names, 4, async (nm) => { if (timeLeft() < 15 * 60e3) return; try { (await pullAll(api, 'serviceKey', { PRDLST_NM: nm }, nm, 2, 20000)).items.forEach(add); } catch (e) { if (e.fatal) throw e; } });
   }
   log(`  UDI/EDI: 받은 ${n} · 급여코드 있는 ${withEdi} · 허가번호 ${Object.keys(map).length}개`);
   if (Object.keys(map).length < 50) throw new Error('UDI/EDI 급여코드 연결이 너무 적습니다');
