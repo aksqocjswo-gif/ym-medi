@@ -1,0 +1,219 @@
+// 식약처 · 심평원 공공데이터를 받아 웹사이트용 데이터 파일(public/data/*.json)을 만듭니다.
+// GitHub Actions에서 실행됩니다. 필요한 환경변수:
+//   DATA_GO_KR_KEY  공공데이터포털 일반 인증키(Decoding)
+//   SITE_URL        (선택) 이전 데이터를 가져올 웹사이트 주소. 예: https://내프로젝트.web.app
+//   REUSE_ONLY=1    (선택) API를 부르지 않고 이전 데이터만 가져옵니다(화면만 고쳤을 때).
+import { mkdir, writeFile } from 'node:fs/promises';
+
+const OUT = new URL('../public/data/', import.meta.url);
+const KEY_RAW = (process.env.DATA_GO_KR_KEY || '').trim();
+const SITE = (process.env.SITE_URL || '').replace(/\/$/, '');
+const REUSE_ONLY = process.env.REUSE_ONLY === '1';
+const API_BASE = process.env.API_BASE || 'https://apis.data.go.kr'; // 테스트용으로만 바꿉니다
+const START = Date.now();
+const BUDGET_MS = +(process.env.TIME_BUDGET_MIN || 300) * 60e3; // 전체 작업 시간 한도
+
+let KEY = KEY_RAW;
+try { if (/%[0-9A-F]{2}/i.test(KEY_RAW)) KEY = decodeURIComponent(KEY_RAW); } catch {}
+
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const norm = (s) => String(s ?? '').trim().toLowerCase().replace(/\s+/g, '');
+const permitKey = (c) => norm(c).replace(/[^0-9a-z가-힣-]/gi, '');
+const timeLeft = () => BUDGET_MS - (Date.now() - START);
+
+async function pmap(arr, n, fn) {
+  const out = new Array(arr.length); let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, arr.length) }, async () => {
+    while (i < arr.length) { const k = i++; out[k] = await fn(arr[k], k); }
+  }));
+  return out;
+}
+
+// ---------- 응답 해석 ----------
+class ApiError extends Error { constructor(m, fatal) { super(m); this.fatal = fatal; } }
+function apiErr(t) {
+  if (/SERVICE_KEY_IS_NOT_REGISTERED/i.test(t)) return new ApiError('인증키가 등록되지 않았거나 이 API에 연결되지 않았습니다', true);
+  if (/LIMITED_NUMBER_OF_SERVICE_REQUESTS/i.test(t)) return new ApiError('오늘 쓸 수 있는 API 호출 횟수를 다 썼습니다', true);
+  if (/SERVICE_ACCESS_DENIED/i.test(t)) return new ApiError('이 API에 활용신청이 되어 있지 않습니다', true);
+  if (/DEADLINE_HAS_EXPIRED/i.test(t)) return new ApiError('인증키 사용 기간이 끝났습니다', true);
+  if (/NO_OPENAPI_SERVICE|<!doctype html|<html/i.test(t)) return new ApiError('NO_SERVICE');
+  if (/ResourceLimit|SERVICETIMEOUT|<resultCode>99</i.test(t)) return new ApiError('BUSY');
+  return null;
+}
+function parseXmlItems(t) {
+  const items = [];
+  for (const m of t.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+    const o = {}; for (const f of m[1].matchAll(/<([A-Za-z0-9_]+)>([\s\S]*?)<\/\1>/g)) o[f[1]] = f[2].replace(/<!\[CDATA\[|\]\]>/g, '').trim();
+    items.push(o);
+  }
+  const total = +(t.match(/<totalCount>(\d+)<\/totalCount>/)?.[1] ?? items.length);
+  const rc = t.match(/<resultCode>([^<]*)<\/resultCode>/)?.[1];
+  if (rc && !['00', '0', '000'].includes(rc.trim())) throw new ApiError('API 오류 ' + rc + ': ' + (t.match(/<resultMsg>([^<]*)</)?.[1] || ''));
+  if (!/<body>|<items/.test(t)) throw new ApiError('NO_SERVICE');
+  return { total, items };
+}
+function parse(t) {
+  const e = apiErr(t); if (e) throw e;
+  const s = t.trim();
+  if (!s.startsWith('{')) return parseXmlItems(s);
+  const d = JSON.parse(s);
+  const body = d.body || d.response?.body; const hdr = d.header || d.response?.header || {};
+  if (!body || typeof body !== 'object') throw new ApiError('NO_SERVICE');
+  if (hdr.resultCode && !['00', '0', '000'].includes(String(hdr.resultCode))) throw new ApiError('API 오류 ' + hdr.resultCode + ': ' + (hdr.resultMsg || ''));
+  let it = body.items || []; if (!Array.isArray(it)) it = it.item || []; if (!Array.isArray(it)) it = [it];
+  return { total: +body.totalCount || it.length, items: it.map((x) => (x && x.item && typeof x.item === 'object' ? x.item : x)) };
+}
+
+let calls = 0;
+async function call(url, params) {
+  const qs = Object.entries(params).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
+  let last;
+  for (let t = 0; t < 5; t++) {
+    try {
+      const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 40e3);
+      const r = await fetch(url + '?' + qs, { signal: ac.signal }); clearTimeout(tm); calls++;
+      const text = await r.text();
+      return parse(text);
+    } catch (e) {
+      last = e; if (e.fatal || e.message === 'NO_SERVICE') throw e;
+      await sleep([500, 1500, 3000, 6000, 10000][t]);
+    }
+  }
+  throw last;
+}
+async function discover(base, ops, probe, needRows) {
+  for (const op of ops) {
+    try { const r = await call(base + op, probe); if (!needRows || r.total > 0 || r.items.length) { log('  주소:', base + op); return base + op; } }
+    catch (e) { if (e.fatal) throw e; }
+  }
+  throw new Error('API 주소를 찾지 못했습니다: ' + base);
+}
+// 한 조건으로 전부 받기. 서버가 허용하는 페이지 크기를 알아서 맞춥니다.
+async function pullAll(url, keyName, filter, label, conc = 6, cap = Infinity) {
+  const first = await call(url, { [keyName]: KEY, pageNo: 1, numOfRows: 1000, type: 'json', _type: 'json', ...filter });
+  const size = first.items.length >= Math.min(1000, first.total) ? 1000 : Math.max(first.items.length, 1);
+  const pages = Math.min(Math.ceil(first.total / size), Math.ceil(cap / size));
+  const out = [...first.items]; let done = 1;
+  if (pages > 1) {
+    const rest = await pmap([...Array(pages - 1).keys()].map((i) => i + 2), conc, async (pg) => {
+      if (timeLeft() < 10 * 60e3) return [];
+      const r = await call(url, { [keyName]: KEY, pageNo: pg, numOfRows: size, type: 'json', _type: 'json', ...filter });
+      if (++done % 50 === 0) log(`  ${label}: ${done}/${pages} 페이지`);
+      return r.items;
+    });
+    rest.forEach((x) => out.push(...x));
+  }
+  return { total: first.total, items: out };
+}
+
+const pk = (o, names) => { for (const n of names) for (const k in o) if (k.toUpperCase() === n) { const v = o[k]; if (v != null && String(v).trim() !== '') return String(v).trim(); } return ''; };
+const valOf = (o, re) => { const k = Object.keys(o).find((k) => re.test(k)); return k ? String(o[k] ?? '').trim() : ''; };
+
+// ---------- 1. 식약처 의료기기 품목허가 (전 품목) ----------
+async function syncCatalog() {
+  const base = API_BASE + '/1471000/MdlpPrdlstPrmisnInfoService06/';
+  const url = process.env.MFDS_URL || await discover(base,
+    ['getMdlpPrdlstPrmisnList06', 'getMdlpPrdlstPrmisnList05', 'getMdlpPrdlstPrmisnList04', 'getMdlpPrdlstPrmisnList03', 'getMdlpPrdlstPrmisnList02', 'getMdlpPrdlstPrmisnList01', 'getMdlpPrdlstPrmisnList', 'getMdlpPrdlstPrmisnInq06'],
+    { serviceKey: KEY, pageNo: 1, numOfRows: 1, type: 'json', prduct: '수액' }, true);
+  let { total, items } = await pullAll(url, 'serviceKey', {}, '식약처 품목');
+  if (total < 1000) { // 조건 없이 안 되면 허가 연도별로
+    log('  조건 없는 전체 조회가 안 되어 허가 연도별로 받습니다');
+    items = []; total = 0;
+    for (let y = new Date().getFullYear(); y >= 1950 && timeLeft() > 20 * 60e3; y--) {
+      const r = await pullAll(url, 'serviceKey', { prmisnDt: String(y) }, y + '년'); total += r.total; items.push(...r.items);
+    }
+  }
+  const seen = new Set(); const rows = []; let gone = 0;
+  for (const x of items) {
+    const maker = pk(x, ['ENTRPS', 'ENTP_NAME']), name = pk(x, ['PRDUCT', 'PRDLST_NM']), code = pk(x, ['PRDUCT_PRMISN_NO', 'MEDDEV_ITEM_NO']);
+    if (!maker || !name) continue;
+    if (pk(x, ['RTRCN_DSCTN_DT', 'RTRCN_DSCTN_DIVS_CD'])) { gone++; continue; }
+    const k = permitKey(code) + '|' + norm(maker) + '|' + norm(name); if (seen.has(k)) continue; seen.add(k);
+    rows.push([maker, name, code, pk(x, ['MANUF_NM', 'MNFT_CLNT_NM'])]);
+  }
+  if (rows.length < 1000) throw new Error(`유효 품목이 ${rows.length}개뿐입니다. 응답 예: ${JSON.stringify(items[0] || {}).slice(0, 300)}`);
+  log(`  식약처: 받은 ${items.length} · 유효 ${rows.length} · 취소·취하 ${gone}`);
+  return { at: new Date().toISOString(), cols: ['maker', 'name', 'code', 'manuf'], rows };
+}
+
+// ---------- 2. 심평원 치료재료 급여·비급여 목록 (전체) ----------
+function mapHira(it) {
+  const gubun = Object.values(it).map(String).find((v) => /^(급여|비급여|선별|삭제|급여중지|행위료|등재)/.test(v.trim())) || '';
+  const pkey = Object.keys(it).find((k) => /amt|prc|pric|uplmt|upr/i.test(k) && /\d/.test(it[k]));
+  const price = pkey ? +String(it[pkey]).replace(/[^\d.]/g, '') : 0;
+  const gcd = valOf(it, /^(pay|insr|gubun|bnft)/i);
+  const gb = gubun || (/^(1|Y|01)$/i.test(gcd) ? '급여' : /^(2|N|02)$/i.test(gcd) ? '비급여' : price > 0 ? '급여' : '');
+  const code = (valOf(it, /^mcat|mtrl.*cd/i) || '').toUpperCase();
+  return [code, valOf(it, /itm.*nm|item.*nm|prd.*nm/i), valOf(it, /mnf|imp|entp|cmpn|bsn/i), gb, price || 0, valOf(it, /mdiv|mid.*cd|mcls/i), valOf(it, /stnd|spec|std|gyu/i), valOf(it, /unit/i)];
+}
+async function syncHira() {
+  const base = API_BASE + '/B551182/mcatInfoService1.2/';
+  const url = process.env.HIRA_URL || await discover(base, ['getPaymentNonPaymentList1.2', 'getPaymentNonPaymentList'], { ServiceKey: KEY, pageNo: 1, numOfRows: 1, _type: 'json' }, false);
+  const { total, items } = await pullAll(url, 'ServiceKey', {}, '심평원 치료재료', 4);
+  if (items[0]) log('  심평원 항목 예:', JSON.stringify(items[0]).slice(0, 400));
+  const map = new Map();
+  for (const it of items) { const r = mapHira(it); if (r[0]) map.set(r[0], r); }
+  if (map.size < 100) throw new Error(`심평원 치료재료가 ${map.size}건뿐입니다 (전체 ${total})`);
+  log(`  심평원: ${map.size}개 코드`);
+  return { at: new Date().toISOString(), cols: ['code', 'name', 'comp', 'gubun', 'price', 'mdiv', 'spec', 'unit'], rows: [...map.values()] };
+}
+
+// ---------- 3. 식약처 UDI/EDI (허가번호 → 급여코드) ----------
+const U = { permit: /PRMISN_NO|PRMSN_NO|ITEM_NO|PRDLST_PRMISN|PERMIT/i, model: /MDL|MODEL|TYPE_NAME/i, edi: /EDI|MCAT|HIRA|INSRN?C?_CD|RCPT_CD|PAY_CD|MDCARE_CD/i };
+const ediOf = (x) => { const k = Object.keys(x).find((k) => U.edi.test(k) && !/YN$/i.test(k)); return k ? String(x[k] ?? '').trim().toUpperCase() : ''; };
+async function syncUdi(catalog) {
+  const base = API_BASE + '/1471000/MdvUdiInfoService/';
+  const url = process.env.UDI_URL || await discover(base,
+    ['getMdvUdiInfoInq', 'getMdvUdiInfoList', 'getMdvUdiInfoInq01', 'getMdvUdiInfoList01', 'getMdvUdiInfo', 'getMdvUdiEdiInfoInq', 'getMdvUdiEdiInfoList', 'getMdvUdiInfoInq02', 'getMdvUdiInfoList02'],
+    { serviceKey: KEY, pageNo: 1, numOfRows: 1, type: 'json', PRDLST_NM: '수액세트' }, true);
+  const map = {}; let n = 0, withEdi = 0;
+  const add = (x) => {
+    n++; const edi = ediOf(x); if (!edi || edi === 'N' || edi === 'Y') return;
+    const p = permitKey(valOf(x, U.permit)); if (!p) return; withEdi++;
+    const arr = map[p] || (map[p] = []); const model = valOf(x, U.model);
+    if (arr.length < 60 && !arr.some((a) => a[1] === edi && a[0] === model)) arr.push([model, edi]);
+  };
+  let r = await pullAll(url, 'serviceKey', {}, 'UDI/EDI', 8);
+  if (r.items[0]) log('  UDI 항목 예:', JSON.stringify(r.items[0]).slice(0, 400));
+  if (r.total > 1000) r.items.forEach(add);
+  else { // 전체 조회가 안 되면 식약처 품목명별로
+    log('  UDI 전체 조회가 안 되어 품목명별로 받습니다');
+    const names = [...new Set(catalog.rows.map((x) => x[1]))];
+    await pmap(names, 4, async (nm) => { if (timeLeft() < 15 * 60e3) return; try { (await pullAll(url, 'serviceKey', { PRDLST_NM: nm }, nm, 2, 20000)).items.forEach(add); } catch (e) { if (e.fatal) throw e; } });
+  }
+  log(`  UDI/EDI: 받은 ${n} · 급여코드 있는 ${withEdi} · 허가번호 ${Object.keys(map).length}개`);
+  if (Object.keys(map).length < 50) throw new Error('UDI/EDI 급여코드 연결이 너무 적습니다');
+  return { at: new Date().toISOString(), map };
+}
+
+// ---------- 실행 ----------
+async function previous(name) {
+  if (!SITE) return null;
+  try { const r = await fetch(`${SITE}/data/${name}.json`, { cache: 'no-store' }); if (r.ok) return await r.json(); } catch {}
+  return null;
+}
+async function step(name, fn) {
+  if (!REUSE_ONLY && KEY) {
+    try { log(`▶ ${name} 받는 중`); const d = await fn(); log(`✔ ${name} 완료`); return { d, fresh: true }; }
+    catch (e) { log(`✖ ${name} 실패: ${e.message}`); if (/호출 횟수|인증키|활용신청|기간/.test(e.message)) process.exitCode = 0; }
+  }
+  const p = await previous(name); if (p) log(`↺ ${name}: 이전 데이터를 그대로 씁니다 (${p.at})`);
+  return { d: p, fresh: false };
+}
+(async () => {
+  if (!KEY && !REUSE_ONLY) log('⚠ DATA_GO_KR_KEY가 없어 이전 데이터만 씁니다');
+  await mkdir(OUT, { recursive: true });
+  const cat = await step('catalog', syncCatalog);
+  const hira = await step('hira', syncHira);
+  const udi = await step('udi', () => syncUdi(cat.d || { rows: [] }));
+  const meta = { at: new Date().toISOString(), calls, files: {} };
+  for (const [name, x] of Object.entries({ catalog: cat, hira, udi })) {
+    if (!x.d) { meta.files[name] = null; continue; }
+    await writeFile(new URL(name + '.json', OUT), JSON.stringify(x.d));
+    meta.files[name] = { at: x.d.at, fresh: x.fresh, count: x.d.rows ? x.d.rows.length : Object.keys(x.d.map || {}).length };
+  }
+  await writeFile(new URL('meta.json', OUT), JSON.stringify(meta));
+  log('완료:', JSON.stringify(meta.files), `API 호출 ${calls}회, ${Math.round((Date.now() - START) / 60e3)}분`);
+  if (!cat.d) { console.error('품목 데이터가 없어 배포를 멈춥니다.'); process.exit(1); }
+})().catch((e) => { console.error(e); process.exit(1); });
