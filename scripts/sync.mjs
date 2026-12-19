@@ -74,8 +74,9 @@ async function call(url, params) {
   for (let t = 0; t < 5; t++) {
     try {
       const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 40e3);
-      const r = await fetch(url + '?' + qs, { signal: ac.signal }); clearTimeout(tm); calls++;
-      const text = await r.text();
+      let r, text;
+      try { r = await fetch(url + '?' + qs, { signal: ac.signal }); text = await r.text(); } finally { clearTimeout(tm); }
+      calls++;
       try { return parse(text); } catch (e) { if (!e.fatal && !['NO_SERVICE', 'MAXROWS', 'BUSY'].includes(e.message)) e.message += ' | 응답: ' + text.replace(/\s+/g, ' ').slice(0, 200); else e.raw = text.replace(/\s+/g, ' ').slice(0, 200); throw e; }
     } catch (e) {
       last = e; if (e.fatal || e.message === 'NO_SERVICE' || e.message === 'MAXROWS') throw e;
@@ -177,8 +178,8 @@ async function syncHira() {
 }
 
 // ---------- 3. 식약처 UDI/EDI (허가번호 → 급여코드) ----------
-const U = { permit: /PRMISN_NO|PRMSN_NO|ITEM_NO|PRDLST_PRMISN|PERMIT/i, model: /MDL|MODEL|TYPE_NAME/i, edi: /EDI|MCAT|HIRA|INSRN?C?_CD|RCPT_CD|PAY_CD|MDCARE_CD/i };
-const ediOf = (x) => { const k = Object.keys(x).find((k) => U.edi.test(k) && !/YN$/i.test(k)); return k ? String(x[k] ?? '').trim().toUpperCase() : ''; };
+const U = { permit: /MDEQ_PRDLST_SN|PRMISN_NO|PRMSN_NO|ITEM_NO|PRDLST_PRMISN|PERMIT/i, model: /UDI_MODL_NM|MODL|MDL|MODEL|TYPE_NAME/i, edi: /CARE_SAL_CD|EDI|MCAT|HIRA|INSRN?C?_CD|RCPT_CD|PAY_CD|MDCARE_CD/i };
+const ediOf = (x) => { const v = pk(x, ['CARE_SAL_CD_INPT_VAL']); if (v) return v.toUpperCase(); const k = Object.keys(x).find((k) => U.edi.test(k) && !/YN$/i.test(k)); return k ? String(x[k] ?? '').trim().toUpperCase() : ''; };
 async function syncUdi(catalog) {
   const base = API_BASE + '/1471000/MdvUdiInfoService/';
   const d = await discover(base,
@@ -188,8 +189,8 @@ async function syncUdi(catalog) {
   const map = {}; let n = 0, withEdi = 0;
   const add = (x) => {
     n++; const edi = ediOf(x); if (!edi || edi === 'N' || edi === 'Y') return;
-    const p = permitKey(valOf(x, U.permit)); if (!p) return; withEdi++;
-    const arr = map[p] || (map[p] = []); const model = valOf(x, U.model);
+    const p = permitKey(pk(x, ['MDEQ_PRDLST_SN']) || valOf(x, U.permit)); if (!p) return; withEdi++;
+    const arr = map[p] || (map[p] = []); const model = pk(x, ['UDI_MODL_NM_SN', 'PRDT_NM_CONT']) || valOf(x, U.model);
     if (arr.length < 60 && !arr.some((a) => a[1] === edi && a[0] === model)) arr.push([model, edi]);
   };
   let r = await pullAll(api, 'serviceKey', {}, 'UDI/EDI', 8);
@@ -234,4 +235,5 @@ async function step(name, fn) {
   await writeFile(new URL('meta.json', OUT), JSON.stringify(meta));
   log('완료:', JSON.stringify(meta.files), `API 호출 ${calls}회, ${Math.round((Date.now() - START) / 60e3)}분`);
   if (!cat.d) { console.error('품목 데이터가 없어 배포를 멈춥니다.'); process.exit(1); }
+  process.exit(0); // 남은 연결이 있어도 바로 끝내기
 })().catch((e) => { console.error(e); process.exit(1); });
