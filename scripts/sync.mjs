@@ -80,7 +80,7 @@ async function call(url, params) {
       try { return parse(text); } catch (e) { if (!e.fatal && !['NO_SERVICE', 'MAXROWS', 'BUSY'].includes(e.message)) e.message += ' | 응답: ' + text.replace(/\s+/g, ' ').slice(0, 200); else e.raw = text.replace(/\s+/g, ' ').slice(0, 200); throw e; }
     } catch (e) {
       last = e; if (e.fatal || e.message === 'NO_SERVICE' || e.message === 'MAXROWS') throw e;
-      if (t === 0) log('    재시도:', e.message.slice(0, 160));
+      if (t === 0 && e.message !== 'BUSY') log('    재시도:', e.message.slice(0, 160));
       await sleep([500, 1500, 3000, 6000, 10000][t]);
     }
   }
@@ -159,7 +159,7 @@ function mapHira(it) {
   const code = (valOf(it, /^mcat|mtrl.*cd/i) || '').toUpperCase();
   return [code, valOf(it, /itm.*nm|item.*nm|prd.*nm/i), valOf(it, /mnf|imp|entp|cmpn|bsn/i), gb, price || 0, valOf(it, /mdiv|mid.*cd|mcls/i), valOf(it, /stnd|spec|std|gyu/i), valOf(it, /unit/i)];
 }
-async function syncHira() {
+async function syncHira(udi, prev) {
   const base = API_BASE + '/B551182/mcatInfoService1.2/';
   const d = await discover(base, ['getPaymentNonPaymentList1.2', 'getPaymentNonPaymentList'], [
     { ServiceKey: KEY, pageNo: 1, numOfRows: 1 },
@@ -168,13 +168,65 @@ async function syncHira() {
     { ServiceKey: KEY, pageNo: 1, numOfRows: 1, _type: 'json' }], false);
   const keyName = 'serviceKey' in d.probe ? 'serviceKey' : 'ServiceKey';
   const api = { url: d.url, extra: d.probe._type ? { _type: 'json' } : {} };
-  const { total, items } = await pullAll(api, keyName, {}, '심평원 치료재료', 4);
-  if (items[0]) log('  심평원 항목 예:', JSON.stringify(items[0]).slice(0, 400));
   const map = new Map();
-  for (const it of items) { const r = mapHira(it); if (r[0]) map.set(r[0], r); }
-  if (map.size < 100) throw new Error(`심평원 치료재료가 ${map.size}건뿐입니다 (전체 ${total})`);
-  log(`  심평원: ${map.size}개 코드`);
-  return { at: new Date().toISOString(), cols: ['code', 'name', 'comp', 'gubun', 'price', 'mdiv', 'spec', 'unit'], rows: [...map.values()] };
+  const put = (it) => { const r = mapHira(it); if (r[0]) { r.push(new Date().toISOString().slice(0, 10)); map.set(r[0], r); } };
+  // 이전에 받아 둔 결과를 먼저 채워 둡니다 (이번에 다시 받으면 덮어씀)
+  const prevRows = prev?.rows || [];
+  for (const r of prevRows) map.set(r[0], r);
+  const before = new Set(prevRows.map((r) => r[0]));
+
+  // (1) 조건 없이 전체
+  let r = await pullAll(api, keyName, {}, '심평원 전체', 4);
+  if (r.total > 1000) { r.items.forEach(put); log(`  심평원: 전체 조회로 ${map.size}개`); return done(); }
+
+  // UDI에서 나온 급여코드 목록
+  const codes = [...new Set(Object.values(udi?.map || {}).flat().map((x) => x[1]).filter(Boolean))].sort();
+  log(`  UDI 급여코드 ${codes.length}개를 기준으로 받습니다`);
+  if (!codes.length) throw new Error('UDI 급여코드가 없어 심평원 조회를 할 수 없습니다');
+
+  // 견본 하나로 응답 모양 확인
+  const sample = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 5, ...api.extra, mcatCd: codes[0] });
+  if (sample.items[0]) log('  심평원 항목 예:', JSON.stringify(sample.items[0]).slice(0, 400));
+
+  // (2) 코드 앞자리로 묶어 받기가 되는지 시험
+  const pre = codes[0].slice(0, 3);
+  try {
+    const t = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 50, ...api.extra, mcatCd: pre });
+    const ok = t.total > 1 && t.items.length > 1 && t.items.every((it) => mapHira(it)[0].startsWith(pre));
+    if (ok) {
+      const prefixes = [...new Set(codes.map((c) => c.slice(0, 3)))];
+      log(`  코드 앞자리 검색이 됩니다 → ${prefixes.length}개 묶음으로 받습니다`);
+      await pmap(prefixes, 3, async (p) => { if (timeLeft() < 8 * 60e3) return; try { (await pullAll(api, keyName, { mcatCd: p }, p, 2)).items.forEach(put); } catch (e) { if (e.fatal) throw e; log(`    ${p} 실패: ${e.message}`); } });
+      return done();
+    }
+    log(`  앞자리 검색은 안 됩니다 (${pre}: ${t.total}건)`);
+  } catch (e) { if (e.fatal) throw e; log('  앞자리 검색 시험 실패:', e.message); }
+
+  // (3) 코드별 조회: 처음 보는 코드 → 오래된 코드 순, 한 번에 최대 HIRA_MAX_CALLS개
+  const MAX = +(process.env.HIRA_MAX_CALLS || 8000);
+  const age = (c) => (map.get(c)?.[8] || '0000');
+  const order = [...codes.filter((c) => !before.has(c)), ...codes.filter((c) => before.has(c)).sort((a, b) => age(a).localeCompare(age(b)))].slice(0, MAX);
+  log(`  코드별 조회 ${order.length}개 (새 코드 ${codes.filter((c) => !before.has(c)).length}개)`);
+  let n = 0, miss = 0;
+  await pmap(order, 4, async (c) => {
+    if (timeLeft() < 8 * 60e3) return;
+    try {
+      const t = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 10, ...api.extra, mcatCd: c });
+      const it = t.items.find((x) => mapHira(x)[0] === c) || t.items[0];
+      if (it) put(it); else { miss++; map.set(c, [c, '', '', '', 0, '', '', '', new Date().toISOString().slice(0, 10), 'none']); }
+    } catch (e) { if (e.fatal) throw e; }
+    if (++n % 500 === 0) log(`    ${n}/${order.length}`);
+  });
+  log(`  코드별 조회 끝: ${n}개 (심평원 목록에 없음 ${miss}개)`);
+  return done();
+
+  function done() {
+    const rows = [...map.values()];
+    if (rows.filter((x) => x[3]).length < 50) throw new Error(`심평원 치료재료가 ${rows.length}건뿐입니다`);
+    log(`  심평원: ${rows.length}개 코드 보유 (UDI 코드 중 ${codes0().filter((c) => map.has(c)).length}/${codes0().length})`);
+    return { at: new Date().toISOString(), cols: ['code', 'name', 'comp', 'gubun', 'price', 'mdiv', 'spec', 'unit', 'checked', 'flag'], rows, total: codes0().length };
+  }
+  function codes0() { return [...new Set(Object.values(udi?.map || {}).flat().map((x) => x[1]).filter(Boolean))]; }
 }
 
 // ---------- 3. 식약처 UDI/EDI (허가번호 → 급여코드) ----------
@@ -224,8 +276,9 @@ async function step(name, fn) {
   if (!KEY && !REUSE_ONLY) log('⚠ DATA_GO_KR_KEY가 없어 이전 데이터만 씁니다');
   await mkdir(OUT, { recursive: true });
   const cat = await step('catalog', syncCatalog);
-  const hira = await step('hira', syncHira);
   const udi = await step('udi', () => syncUdi(cat.d || { rows: [] }));
+  const prevHira = await previous('hira');
+  const hira = await step('hira', () => syncHira(udi.d, prevHira));
   const meta = { at: new Date().toISOString(), calls, files: {} };
   for (const [name, x] of Object.entries({ catalog: cat, hira, udi })) {
     if (!x.d) { meta.files[name] = null; continue; }
