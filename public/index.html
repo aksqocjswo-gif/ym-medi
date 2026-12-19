@@ -150,7 +150,7 @@ async function load(name){
 (async()=>{
   try{
     const [meta,cat,hira,udi]=await Promise.all([load('meta').catch(()=>null),load('catalog'),load('hira').catch(()=>null),load('udi').catch(()=>null)]);
-    if(hira){for(const r of hira.rows){if(r[9]==='none'){NOTF.add(r[0]);continue}HIRA.set(r[0],{code:r[0],name:r[1],comp:r[2],gubun:r[3],price:+r[4]||0,mdiv:r[5],spec:r[6],unit:r[7]})}hiraDone=!hira.total||HIRA.size+NOTF.size>=hira.total}
+    if(hira){for(const r of hira.rows){if(r[9]==='none'){NOTF.add(r[0]);continue}HIRA.set(r[0],{code:r[0],name:r[1],comp:r[2],gubun:r[3],price:+r[4]||0,mdiv:r[5],spec:r[6],unit:r[7],mdivNm:r[10]||'',ldivNm:r[11]||''})}hiraDone=!hira.total||HIRA.size+NOTF.size>=hira.total}
     if(udi){UDI=udi.map||{};udiLoaded=true}
     items=cat.rows.map((r,i)=>({id:i,maker:r[0],name:r[1],code:r[2]||'',manuf:r[3]||''}));
     items.sort((a,b)=>coll.compare(a.name,b.name)||coll.compare(a.maker,b.maker));
@@ -220,7 +220,7 @@ function showItem(it){
 }
 function showCode(h,inLeft){
   const pseudo={id:'h_'+h.code};picked=pseudo;
-  $('sel').innerHTML=`<b>${esc(h.name||h.code)}</b><span class="mute">${esc(h.comp||'')}${h.comp?' · ':''}심평원 치료재료 코드 ${esc(h.code)}${h.mdiv?' · 중분류 '+esc(h.mdiv):''}</span>`;
+  $('sel').innerHTML=`<b>${esc(h.name||h.code)}</b><span class="mute">${esc(h.comp||'')}${h.comp?' · ':''}심평원 치료재료 코드 ${esc(h.code)}${h.mdivNm||h.mdiv?' · 중분류 '+esc(h.mdivNm||h.mdiv):''}</span>`;
   render([{model:h.spec||'',edi:h.code}]);
   if(inLeft){
     const box=$('codeBox');
@@ -236,7 +236,7 @@ function showGroup(h){
   const all=[...HIRA.values()].filter(x=>x.mdiv===h.mdiv);
   const same=all.filter(x=>x.code!==h.code&&(isPay(h.gubun)&&h.price?x.price===h.price&&isPay(x.gubun):!isPay(x.gubun)));
   same.sort((a,b)=>coll.compare(a.comp||'',b.comp||''));
-  gb.innerHTML=`<p class="mute" style="font-size:13px;margin:10px 0 6px"><b>${esc(h.code)}</b>와 같은 군 · 중분류 ${esc(h.mdiv)} · 고시가 ${isPay(h.gubun)&&h.price?esc(won(h.price)):'-'} 동일 품목 ${same.length}개 (중분류 전체 ${all.length}개)</p>`+
+  gb.innerHTML=`<p class="mute" style="font-size:13px;margin:10px 0 6px"><b>${esc(h.code)}</b>와 같은 군 · 중분류 ${esc(h.mdivNm||h.mdiv)} · 고시가 ${isPay(h.gubun)&&h.price?esc(won(h.price)):'-'} 동일 품목 ${same.length}개 (중분류 전체 ${all.length}개)</p>`+
     (same.length?`<div style="max-height:300px;overflow:auto;border-top:1px solid var(--line)">${same.map((x,i)=>`<button type="button" class="row" data-g="${i}"><b>${esc(x.name||x.code)}</b><span>${esc(x.code)} · ${esc(x.comp||'')}${x.spec?' · '+esc(x.spec):''}</span></button>`).join('')}</div>`:'<p class="mute">같은 고시가의 다른 품목이 없습니다.</p>');
   gb.querySelectorAll('[data-g]').forEach(b=>b.onclick=()=>{gb.querySelectorAll('[data-g]').forEach(x=>x.setAttribute('aria-pressed','false'));b.setAttribute('aria-pressed','true');showCode(same[+b.dataset.g],false)});
   gb.scrollIntoView({behavior:'smooth',block:'nearest'});
