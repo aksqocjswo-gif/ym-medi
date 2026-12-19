@@ -9,6 +9,7 @@ const OUT = new URL('../public/data/', import.meta.url);
 const KEY_RAW = (process.env.DATA_GO_KR_KEY || '').trim();
 const SITE = (process.env.SITE_URL || '').replace(/\/$/, '');
 const REUSE_ONLY = process.env.REUSE_ONLY === '1';
+const MODE = (process.env.MODE || 'full').trim(); // full: 전부 / hira: 심평원만 이어 받기
 const API_BASE = process.env.API_BASE || 'https://apis.data.go.kr'; // 테스트용으로만 바꿉니다
 const START = Date.now();
 const BUDGET_MS = +(process.env.TIME_BUDGET_MIN || 300) * 60e3; // 전체 작업 시간 한도
@@ -73,7 +74,7 @@ async function call(url, params) {
   let last;
   for (let t = 0; t < 5; t++) {
     try {
-      const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 25e3);
+      const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 45e3);
       let r, text;
       try { r = await fetch(url + '?' + qs, { signal: ac.signal }); text = await r.text(); } finally { clearTimeout(tm); }
       calls++;
@@ -177,67 +178,15 @@ async function syncHira(udi, prev) {
   for (const r of prevRows) map.set(r[0], r);
   const before = new Set(prevRows.map((r) => r[0]));
 
-  // (1) 조건 없이 전체
-  let r = await pullAll(api, keyName, {}, '심평원 전체', 4);
-  if (r.total > 1000) { r.items.forEach(put); log(`  심평원: 전체 조회로 ${map.size}개`); return done(); }
 
   // UDI에서 나온 급여코드 목록
   const codes = [...new Set(Object.values(udi?.map || {}).flat().map((x) => x[1]).filter(Boolean))].sort();
   log(`  UDI 급여코드 ${codes.length}개를 기준으로 받습니다`);
   if (!codes.length) throw new Error('UDI 급여코드가 없어 심평원 조회를 할 수 없습니다');
 
-  // 견본 하나로 응답 모양 확인
-  const sample = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 5, ...api.extra, mcatCd: codes[0] });
-  if (sample.items[0]) log('  심평원 항목 예:', JSON.stringify(sample.items[0]).slice(0, 400));
-
-  // (2) 코드 앞자리로 묶어 받기가 되는지 시험
-  const pre = codes[0].slice(0, 3);
-  try {
-    const t = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 50, ...api.extra, mcatCd: pre });
-    const ok = t.total > 1 && t.items.length > 1 && t.items.every((it) => mapHira(it)[0].startsWith(pre));
-    if (ok) {
-      const prefixes = [...new Set(codes.map((c) => c.slice(0, 3)))];
-      log(`  코드 앞자리 검색이 됩니다 → ${prefixes.length}개 묶음으로 받습니다`);
-      await pmap(prefixes, 3, async (p) => { if (timeLeft() < 8 * 60e3) return; try { (await pullAll(api, keyName, { mcatCd: p }, p, 2)).items.forEach(put); } catch (e) { if (e.fatal) throw e; log(`    ${p} 실패: ${e.message}`); } });
-      return done();
-    }
-    log(`  앞자리 검색은 안 됩니다 (${pre}: ${t.total}건)`);
-  } catch (e) { if (e.fatal) throw e; log('  앞자리 검색 시험 실패:', e.message); }
-
-  // (3) 분류(대분류·중분류)로 묶어 받기가 되는지 시험
-  const s0 = sample.items[0] || {};
-  const groupKeys = ['ldivCd', 'mdivCd', 'ldgrpCd'].filter((k) => s0[k]);
-  for (const gk of groupKeys) {
-    try {
-      const t = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 50, ...api.extra, [gk]: s0[gk] });
-      const ok = t.total > 1 && t.items.length > 1 && t.items.every((it) => String(it[gk]) === String(s0[gk]));
-      log(`  ${gk}=${s0[gk]} 묶음 검색: ${ok ? '됩니다' : '안 됩니다'} (${t.total}건)`);
-      if (!ok) continue;
-      // 아직 모르는 코드 하나를 찾아 그 분류를 알아낸 뒤, 그 분류 전체를 받기
-      const seenGroups = new Set(); let calls0 = 0;
-      const isNew = (c) => map.get(c)?.[8] === today;
-      for (const c of codes) {
-        if (isNew(c)) continue;
-        if (timeLeft() < 10 * 60e3 || calls0 > 9000) break;
-        try {
-          const one = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 10, ...api.extra, mcatCd: c }); calls0++;
-          const it = one.items.find((x) => mapHira(x)[0] === c) || one.items[0];
-          if (!it) { map.set(c, [c, '', '', '', 0, '', '', '', today, 'none', '', '', '']); continue; }
-          put(it);
-          const gv = String(it[gk] ?? ''); if (!gv || seenGroups.has(gv)) continue; seenGroups.add(gv);
-          const r2 = await pullAll(api, keyName, { [gk]: gv }, gk + '=' + gv, 1); calls0 += Math.ceil(r2.total / 100) || 1;
-          r2.items.forEach(put);
-          if (seenGroups.size % 20 === 0) log(`    묶음 ${seenGroups.size}개 · 확인된 코드 ${codes.filter(isNew).length}/${codes.length} · 호출 ${calls0}`);
-        } catch (e) { if (e.fatal) throw e; }
-      }
-      const fresh = () => codes.filter((c) => !isNew(c));
-      log(`  묶음 조회 끝: 묶음 ${seenGroups.size}개, 남은 코드 ${fresh().length}개`);
-      return done();
-    } catch (e) { if (e.fatal) throw e; log(`  ${gk} 묶음 검색 실패:`, e.message); }
-  }
 
   // (4) 코드별 조회: 처음 보는 코드 → 오래된 코드 순, 한 번에 최대 HIRA_MAX_CALLS개
-  const MAX = +(process.env.HIRA_MAX_CALLS || 8000);
+  const MAX = +(process.env.HIRA_MAX_CALLS || 9000);
   const age = (c) => (map.get(c)?.[8] || '0000');
   const order = [...codes.filter((c) => !before.has(c)), ...codes.filter((c) => before.has(c)).sort((a, b) => age(a).localeCompare(age(b)))].slice(0, MAX);
   log(`  코드별 조회 ${order.length}개 (새 코드 ${codes.filter((c) => !before.has(c)).length}개)`);
@@ -249,14 +198,14 @@ async function syncHira(udi, prev) {
       const it = t.items.find((x) => mapHira(x)[0] === c) || t.items[0];
       if (it) put(it); else { miss++; map.set(c, [c, '', '', '', 0, '', '', '', today, 'none', '', '', '']); }
     } catch (e) { if (e.fatal) throw e; }
-    if (++n % 500 === 0) log(`    ${n}/${order.length}`);
+    if (++n % 200 === 0) log(`    ${n}/${order.length} (남은 시간 ${Math.round(timeLeft() / 60e3)}분)`);
   });
   log(`  코드별 조회 끝: ${n}개 (심평원 목록에 없음 ${miss}개)`);
   return done();
 
   function done() {
     const rows = [...map.values()];
-    if (rows.filter((x) => x[3]).length < 50) throw new Error(`심평원 치료재료가 ${rows.length}건뿐입니다`);
+    if (!rows.length) throw new Error('심평원 치료재료를 하나도 받지 못했습니다');
     log(`  심평원: ${rows.length}개 코드 보유 (UDI 코드 중 ${codes0().filter((c) => map.has(c)).length}/${codes0().length})`);
     return { at: new Date().toISOString(), cols: ['code', 'name', 'comp', 'gubun', 'price', 'mdiv', 'spec', 'unit', 'checked', 'flag', 'mdivNm', 'ldivNm', 'imp'], rows, total: codes0().length };
   }
@@ -309,8 +258,10 @@ async function step(name, fn) {
 (async () => {
   if (!KEY && !REUSE_ONLY) log('⚠ DATA_GO_KR_KEY가 없어 이전 데이터만 씁니다');
   await mkdir(OUT, { recursive: true });
-  const cat = await step('catalog', syncCatalog);
-  const udi = await step('udi', () => syncUdi(cat.d || { rows: [] }));
+  const skip = MODE === 'hira';
+  const cat = skip ? { d: await previous('catalog'), fresh: false } : await step('catalog', syncCatalog);
+  const udi = skip ? { d: await previous('udi'), fresh: false } : await step('udi', () => syncUdi(cat.d || { rows: [] }));
+  if (skip) log(`심평원만 이어 받기 모드 (품목 ${cat.d ? '이전 데이터' : '없음'}, UDI ${udi.d ? '이전 데이터' : '없음'})`);
   const prevHira = await previous('hira');
   const hira = await step('hira', () => syncHira(udi.d, prevHira));
   const meta = { at: new Date().toISOString(), calls, files: {} };
