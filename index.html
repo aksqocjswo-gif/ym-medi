@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>의료기기 수익률 분석 프로그램</title>
+<meta name="description" content="식약처 허가품목 · 심평원 치료재료 급여기준 · 여신 금융비용을 반영한 품목별 수익성 분석">
+<link href="https://cdn.jsdelivr.net/npm/pretendard@1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#f3f4f6;--panel:#fff;--field:#f7f8fa;--line:#dde1e6;--ink:#1b2430;--mute:#5c6673;--acc:#0f5f6b;--neg:#b42318}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Pretendard Variable",Pretendard,"Malgun Gothic",system-ui,sans-serif;letter-spacing:-.01em;overflow-x:clip}
+h1,h2{margin:0;line-height:1.15}
+input,button{font:inherit;font-size:16px}
+input{width:100%;height:44px;padding:0 12px;border-radius:6px;border:1px solid #c9ced6;background:#fff;color:var(--ink)}
+input:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+label{display:block;font-size:13px;color:var(--mute);margin-bottom:4px}
+button{min-height:40px;padding:0 14px;border-radius:6px;border:1px solid #c9ced6;background:#fff;color:var(--ink);cursor:pointer;font-weight:500}
+button:hover{background:#f1f3f5}
+.mute{color:var(--mute);font-size:14px}
+.neg{color:var(--neg)!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+header{background:#1c2530;color:#fff;border-bottom:3px solid var(--acc)}
+header .in{max-width:1600px;margin:0 auto;padding:12px 18px 10px;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:end;justify-content:space-between}
+header h1{font-size:clamp(20px,2.4vw,26px);font-weight:700;letter-spacing:-.02em}
+header p{margin:3px 0 0;color:#b8c0ca;font-size:14px}
+#status{color:#b8c0ca;font-size:13px}
+
+main{max-width:1600px;margin:0 auto;padding:0 18px 40px}
+.grid{display:grid;grid-template-columns:minmax(0,.95fr) minmax(0,1.15fr) minmax(0,.95fr);gap:14px;margin-top:14px;align-items:start}
+@media(max-width:1100px){.grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.grid>section:last-child{grid-column:1/-1}}
+@media(max-width:720px){.grid{grid-template-columns:minmax(0,1fr)}}
+@media(min-width:1101px){.grid>section{max-height:calc(100vh - 118px);overflow:auto}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;box-shadow:0 1px 2px rgba(16,24,40,.05)}
+.card h2{font-size:16px;font-weight:700;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.box{padding:12px 14px;border-radius:10px;background:var(--field);border:1px solid #e6e9ed}
+
+#q{height:48px;font-size:17px}
+#list{margin-top:10px;max-height:calc(100vh - 290px);min-height:200px;overflow:auto;border-top:1px solid var(--line)}
+.row{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;padding:9px 6px;min-height:0}
+.row:hover{background:#f5f7f8}.row[aria-pressed=true]{background:#eaf3f2;box-shadow:inset 3px 0 0 var(--acc)}
+.row b{display:block;font-weight:600}.row span{font-size:13px;color:var(--mute)}
+#more{font-size:13px;color:var(--mute);padding:8px 0}
+.tools{display:flex;gap:8px;flex-wrap:wrap}
+
+#sel{margin-bottom:12px}#sel b{display:block;font-size:18px}
+.kv{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0 0 12px}
+@media(max-width:520px){.kv{grid-template-columns:minmax(0,1fr)}}
+.kv>div{padding:12px 14px;border-radius:10px;background:var(--field);border:1px solid #e6e9ed}
+.kv span{display:block;font-size:13px;color:var(--mute)}
+.kv b{display:block;font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:2px;overflow-wrap:anywhere}
+.kv b.pay{color:#0b5249}.kv b.non{color:#8a5a00}.kv b.no{color:#5c6673}
+.badge{display:inline-block;padding:3px 10px;border-radius:999px;font-weight:700;font-size:14px;margin-right:8px}
+.b-pay{background:#e3f1ef;color:#0b5249}.b-non{background:#fbf0dc;color:#7a4b00}.b-no{background:#eceef1;color:#3e4652}.b-mix{background:#eef0f7;color:#33406b}
+table{width:100%;border-collapse:collapse;font-size:14px;margin-top:10px}
+th,td{padding:6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--mute);font-weight:500;font-size:12px}
+td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.scroll{overflow-x:auto;max-height:260px;overflow-y:auto}
+
+.inputs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.inputs input{height:46px;font-size:18px;font-variant-numeric:tabular-nums}
+#rate{border-color:var(--acc)}
+.big{margin-top:14px;padding:14px 16px;border-radius:10px;background:var(--field);border:1px solid #e6e9ed}
+.big .k{font-size:14px;color:var(--mute)}
+.big .v{font-size:clamp(32px,5vw,46px);font-weight:700;letter-spacing:-.02em;line-height:1.05;color:var(--acc);font-variant-numeric:tabular-nums}
+.rows{margin-top:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px}
+.rows span{display:block;font-size:13px;color:var(--mute)}
+.rows b{font-size:19px;font-weight:600;font-variant-numeric:tabular-nums}
+.basis{margin-top:10px;font-size:13px;color:var(--mute)}
+footer{max-width:1600px;margin:18px auto 0;padding:0 18px 30px;font-size:13px;color:var(--mute)}
+</style>
+</head>
+<body>
+<header><div class="in">
+  <div><h1>의료기기 수익률 분석 프로그램</h1><p>식약처 허가품목 · 심평원 치료재료 급여기준 · 여신 금융비용을 반영한 품목별 수익성 분석</p></div>
+  <div id="status">데이터 불러오는 중…</div>
+</div></header>
+
+<main>
+<div class="grid">
+<section class="card" aria-label="품목 검색">
+  <h2>품목 검색</h2>
+  <label for="q">품목명, 업체명, 제조사명, 허가번호, 급여코드</label>
+  <input id="q" type="search" placeholder="예: 수액세트, 협성메디칼, 제허 15-353, K3100105" autocomplete="off">
+  <div id="codeBox"></div>
+  <div id="list" role="list"></div>
+  <div id="more"></div>
+</section>
+
+<section class="card" aria-label="품목 정보">
+  <h2>품목 정보 · 급여 기준</h2>
+  <div class="box" id="sel"><span class="mute">왼쪽에서 품목을 고르세요. 고르지 않아도 계산은 됩니다.</span></div>
+  <div class="kv" aria-live="polite">
+    <div><span>품목구분</span><b id="kCls">-</b></div>
+    <div><span>급여코드</span><b id="kCode">-</b></div>
+    <div><span>고시가 (상한가)</span><b id="kPrice">-</b></div>
+  </div>
+  <div class="box" id="reimb"><div class="mute">왼쪽에서 품목을 누르면 품목구분(급여 / 비급여 / 산정불가), 급여코드, 고시가가 위 칸에 나옵니다.</div></div>
+</section>
+
+<section class="card" aria-label="마진 계산">
+  <h2>마진 계산</h2>
+  <form class="inputs" autocomplete="off" onsubmit="return false">
+    <div><label for="buy">매입가 (개당, 원)</label><input id="buy" type="number" min="0" step="1" inputmode="numeric"></div>
+    <div><label for="sell">매출가 (개당, 원)</label><input id="sell" type="number" min="0" step="1" inputmode="numeric"></div>
+    <div><label for="qty">월 평균 수량</label><input id="qty" type="number" min="0" step="1" value="1" inputmode="numeric"></div>
+    <div><label for="credit">여신 개월 수</label><input id="credit" type="number" min="0" step="1" value="0" inputmode="numeric"></div>
+    <div><label for="rate">연 이자율 (%)</label><input id="rate" type="number" min="0" max="100" step="0.01" value="4" inputmode="decimal"></div>
+  </form>
+  <div class="big">
+    <div class="k">월평균 실질 마진 (여신 이자 차감)</div>
+    <div class="v" id="net">–</div>
+    <div class="rows">
+      <div><span>개당 마진</span><b id="unit">–</b></div>
+      <div><span>마진율 (이자 전)</span><b id="gRate">–</b></div>
+      <div><span>월 마진 (이자 전)</span><b id="gross">–</b></div>
+      <div><span>월 여신 이자</span><b id="int">–</b></div>
+      <div><span>월 매출</span><b id="sales">–</b></div>
+      <div><span>실질 마진율</span><b id="nRate">–</b></div>
+    </div>
+    <div class="basis">여신 이자 = <span id="basis"></span></div>
+  </div>
+</section>
+</div>
+</main>
+<footer id="foot">출처: 식품의약품안전처 의료기기 품목허가 정보 · 의료기기 UDI/EDI 정보, 건강보험심사평가원 치료재료정보조회서비스 (공공데이터포털)</footer>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const won=n=>Math.round(n).toLocaleString('ko-KR')+'원';
+const pct=n=>isFinite(n)?(n*100).toFixed(1)+'%':'–';
+const norm=s=>String(s??'').trim().toLowerCase().replace(/\s+/g,'');
+const permitKey=c=>norm(c).replace(/[^0-9a-z가-힣-]/gi,'');
+const coll=new Intl.Collator('ko');
+let items=[],HIRA=new Map(),NOTF=new Set(),UDI={},udiLoaded=false,picked=null,hiraDone=false;
+
+/* ---------- 데이터 불러오기 ---------- */
+async function load(name){
+  const r=await fetch('data/'+name+'.json');if(!r.ok)throw new Error(name+' '+r.status);
+  const total=+r.headers.get('content-length')||0;
+  if(!r.body||!total)return r.json();
+  const rd=r.body.getReader();const parts=[];let got=0;
+  for(;;){const {done,value}=await rd.read();if(done)break;parts.push(value);got+=value.length;$('status').textContent=`데이터 불러오는 중… ${name} ${Math.round(got/1048576*10)/10}MB`}
+  return JSON.parse(new TextDecoder().decode(await new Blob(parts).arrayBuffer()));
+}
+(async()=>{
+  try{
+    const [meta,cat,hira,udi]=await Promise.all([load('meta').catch(()=>null),load('catalog'),load('hira').catch(()=>null),load('udi').catch(()=>null)]);
+    if(hira){for(const r of hira.rows){if(r[9]==='none'){NOTF.add(r[0]);continue}HIRA.set(r[0],{code:r[0],name:r[1],comp:r[2],gubun:r[3],price:+r[4]||0,mdiv:r[5],spec:r[6],unit:r[7]})}hiraDone=!hira.total||HIRA.size+NOTF.size>=hira.total}
+    if(udi){UDI=udi.map||{};udiLoaded=true}
+    items=cat.rows.map((r,i)=>({id:i,maker:r[0],name:r[1],code:r[2]||'',manuf:r[3]||''}));
+    items.sort((a,b)=>coll.compare(a.name,b.name)||coll.compare(a.maker,b.maker));
+    for(const it of items){const cs=(UDI[permitKey(it.code)]||[]).map(x=>x[1]);it.codes=[...new Set(cs)];it._t=norm([it.name,it.maker,it.manuf,it.code,it.codes.join(' ')].join(' '))}
+    const d=meta?.at||cat.at;
+    $('status').textContent=`품목 ${items.length.toLocaleString('ko-KR')}개 · 급여코드 ${HIRA.size.toLocaleString('ko-KR')}개${hira&&hira.total&&!hiraDone?` (수집 중 ${Math.round((HIRA.size+NOTF.size)/hira.total*100)}%)`:''} · 데이터 기준 ${new Date(d).toLocaleDateString('ko-KR')}`;
+    $('foot').textContent+=` · 데이터 기준 ${new Date(d).toLocaleString('ko-KR')}`;
+    search();
+  }catch(e){$('status').textContent='데이터를 불러오지 못했습니다. 잠시 후 새로고침해 주세요.';$('more').textContent='데이터 파일이 아직 없을 수 있습니다. GitHub Actions에서 데이터 갱신을 먼저 실행해 주세요.'}
+})();
+
+/* ---------- 검색 ---------- */
+const EDI_RE=/^[a-z]{1,2}\d{6,8}$/i;
+function search(){
+  const raw=$('q').value.trim();
+  const words=raw.toLowerCase().split(/\s+/).filter(Boolean).map(norm);
+  let list=items;
+  if(words.length)list=items.filter(i=>words.every(w=>i._t.includes(w)));
+  // 급여코드를 넣으면 심평원 목록에서 바로 보여 주기
+  const box=$('codeBox');
+  if(words.length===1&&EDI_RE.test(raw)&&HIRA.has(raw.toUpperCase())){showCode(HIRA.get(raw.toUpperCase()),true)}
+  else if(words.length===1&&EDI_RE.test(raw)&&HIRA.size){box.innerHTML=`<p class="mute" style="margin:10px 0 0">심평원 치료재료 목록에 ${esc(raw.toUpperCase())} 코드가 없습니다.</p>`}
+  else box.innerHTML='';
+  const show=list.slice(0,150);
+  $('list').innerHTML=show.map(i=>`<button type="button" class="row" role="listitem" data-id="${i.id}" aria-pressed="${picked&&picked.id===i.id}"><b>${esc(i.name)}</b><span>${esc(i.maker)}${i.manuf&&i.manuf!==i.maker?' · 제조 '+esc(i.manuf):''}${i.code?' · '+esc(i.code):''}${i.codes.length?' · 급여코드 '+esc(i.codes.slice(0,3).join(', '))+(i.codes.length>3?' 외':''):''}</span></button>`).join('');
+  $('more').textContent=!items.length?'':!list.length?'허가품목 검색 결과가 없습니다. 더 짧은 단어로 찾아 보세요.':list.length>150?`${list.length.toLocaleString('ko-KR')}개 중 150개 표시 · 단어를 더 넣어 좁혀 보세요 (예: 수액세트 한국)`:`${list.length.toLocaleString('ko-KR')}개`;
+}
+let st=0;$('q').addEventListener('input',()=>{clearTimeout(st);st=setTimeout(search,items.length>20000?160:40)});
+$('list').addEventListener('click',e=>{
+  const b=e.target.closest('[data-id]');if(!b)return;
+  picked=items.find(i=>i.id===+b.dataset.id);if(!picked)return;
+  $('list').querySelectorAll('[aria-pressed]').forEach(x=>x.setAttribute('aria-pressed',x===b));
+  $('sel').innerHTML=`<b>${esc(picked.name)}</b><span class="mute">${esc(picked.maker)}${picked.manuf&&picked.manuf!==picked.maker?' · 제조 '+esc(picked.manuf):''}${picked.code?' · '+esc(picked.code):''}</span>`;
+  showItem(picked);
+  if(matchMedia('(max-width:1100px)').matches)$('sel').scrollIntoView({behavior:'smooth',block:'start'});
+});
+
+/* ---------- 급여 / 비급여 / 산정불가 ---------- */
+function setKV(cls,code,price,c){$('kCls').textContent=cls;$('kCls').className=c||'';$('kCode').textContent=code;$('kPrice').textContent=price}
+const isPay=g=>/급여|선별/.test(g||'')&&!/비급여/.test(g||'');
+function render(models,note){
+  const rows=[];const seen=new Set();
+  for(const m of models){const k=m.edi+'|'+m.model;if(seen.has(k))continue;seen.add(k);rows.push({m,h:m.edi?HIRA.get(m.edi):null})}
+  const codes=[...new Set(rows.filter(x=>x.m.edi).map(x=>x.m.edi))];
+  const g=rows.filter(x=>x.m.edi).map(x=>x.h?x.h.gubun:'');
+  const known=rows.filter(x=>x.m.edi&&(x.h||NOTF.has(x.m.edi))).length;
+  let c;
+  if(!rows.length)c='none';else if(!codes.length)c='no';
+  else if(!known)c='pending';
+  else{const p=g.some(isPay),n=g.some(x=>/비급여/.test(x));c=p&&n?'mix':p?'pay':n?'non':g.every(x=>/행위료|삭제|중지/.test(x)&&x)?'no':'mix'}
+  const label={pay:'급여',non:'비급여',no:'산정불가',mix:'급여·비급여 혼재',none:'정보 없음',pending:'급여 정보 수집 중'}[c];
+  const payP=rows.filter(x=>x.h&&isPay(x.h.gubun)&&x.h.price).map(x=>x.h.price);const lo=Math.min(...payP),hi=Math.max(...payP);
+  setKV(label,codes.length?(codes.length>3?codes.slice(0,3).join(', ')+` 외 ${codes.length-3}개`:codes.join(', ')):'-',payP.length&&(c==='pay'||c==='mix')?(lo===hi?won(lo):`${won(lo)} ~ ${won(hi)}`):'-',{pay:'pay',non:'non',no:'no'}[c]||'');
+  const desc={pay:'심평원 고시 급여 품목입니다. 고시가(상한가) 이하로 청구됩니다.',non:'심평원 고시 비급여 품목입니다.',no:'급여·비급여 목록에 별도 등재되지 않은 품목입니다 (행위료 포함 등 별도 산정 불가).',mix:'모델(규격)마다 급여 구분이 다릅니다. 아래 표를 확인하세요.',pending:'급여코드는 확인됐고, 심평원 급여 구분·고시가는 다음 데이터 갱신 때 채워집니다.',none:udiLoaded?'식약처 UDI/EDI 정보에 이 허가번호의 급여코드 등록 내역이 없습니다.':'급여 연결 데이터가 아직 준비되지 않았습니다.'}[c];
+  const bc={pay:'b-pay',non:'b-non',no:'b-no',mix:'b-mix',none:'b-no',pending:'b-no'}[c];
+  const firstGroup=rows.find(x=>x.h&&x.h.mdiv)?.h;
+  $('reimb').innerHTML=`<div><span class="badge ${bc}">${esc(label)}</span><span class="mute">${esc(desc)}</span></div>`+
+    (rows.length?`<div class="scroll"><table><thead><tr><th>모델명</th><th>급여코드</th><th>구분</th><th>규격·단위</th><th style="text-align:right">고시가</th></tr></thead><tbody>${rows.slice(0,80).map(({m,h})=>`<tr><td>${esc(m.model||'-')}</td><td>${esc(m.edi||'-')}</td><td>${esc(m.edi?(h?h.gubun||'-':NOTF.has(m.edi)?'심평원 목록에 없음':'수집 중'):'산정불가')}</td><td>${esc(h?[h.spec,h.unit].filter(Boolean).join(' · '):'')}</td><td class="n">${h&&isPay(h.gubun)&&h.price?esc(won(h.price)):'-'}</td></tr>`).join('')}</tbody></table></div>`:'')+
+    `<div class="tools" style="margin-top:10px">${payP.length?'<button type="button" id="usePrice">고시가를 매출가로 넣기</button>':''}${firstGroup?'<button type="button" id="grp">같은 군에 속한 품목 보기</button>':''}</div>`+(note?`<div class="mute" style="font-size:13px;margin-top:8px">${esc(note)}</div>`:'');
+  if($('usePrice'))$('usePrice').onclick=()=>{$('sell').value=Math.max(...payP);calc()};
+  if($('grp'))$('grp').onclick=()=>showGroup(firstGroup);
+}
+function showItem(it){
+  const models=(UDI[permitKey(it.code)]||[]).map(([model,edi])=>({model,edi}));
+  if(!models.length&&udiLoaded){render([{model:'',edi:''}]);return}
+  render(models);
+}
+function showCode(h,inLeft){
+  const pseudo={id:'h_'+h.code};picked=pseudo;
+  $('sel').innerHTML=`<b>${esc(h.name||h.code)}</b><span class="mute">${esc(h.comp||'')}${h.comp?' · ':''}심평원 치료재료 코드 ${esc(h.code)}${h.mdiv?' · 중분류 '+esc(h.mdiv):''}</span>`;
+  render([{model:h.spec||'',edi:h.code}]);
+  if(inLeft){
+    const box=$('codeBox');
+    box.innerHTML=`<div class="box" style="margin-top:10px"><b>${esc(h.name||h.code)}</b><div class="mute">${esc(h.code)} · ${esc(h.gubun||'구분 미상')}${isPay(h.gubun)&&h.price?' · 고시가 '+esc(won(h.price)):''}${h.comp?' · '+esc(h.comp):''}</div>
+      <div class="tools" style="margin-top:8px">${h.comp?'<button type="button" id="cComp">이 업체 허가품목 목록 보기</button>':''}${h.mdiv?'<button type="button" id="cGrp">같은 군에 속한 품목 보기</button>':''}</div><div id="groupBox"></div></div>`;
+    if($('cComp'))$('cComp').onclick=()=>{$('q').value=h.comp.replace(/\(주\)|주식회사|㈜|\(유\)/g,'').trim();search()};
+    if($('cGrp'))$('cGrp').onclick=()=>showGroup(h);
+  }
+}
+function showGroup(h){
+  let gb=$('groupBox');
+  if(!gb){$('codeBox').innerHTML='<div class="box" style="margin-top:10px"><div id="groupBox"></div></div>';gb=$('groupBox')}
+  const all=[...HIRA.values()].filter(x=>x.mdiv===h.mdiv);
+  const same=all.filter(x=>x.code!==h.code&&(isPay(h.gubun)&&h.price?x.price===h.price&&isPay(x.gubun):!isPay(x.gubun)));
+  same.sort((a,b)=>coll.compare(a.comp||'',b.comp||''));
+  gb.innerHTML=`<p class="mute" style="font-size:13px;margin:10px 0 6px"><b>${esc(h.code)}</b>와 같은 군 · 중분류 ${esc(h.mdiv)} · 고시가 ${isPay(h.gubun)&&h.price?esc(won(h.price)):'-'} 동일 품목 ${same.length}개 (중분류 전체 ${all.length}개)</p>`+
+    (same.length?`<div style="max-height:300px;overflow:auto;border-top:1px solid var(--line)">${same.map((x,i)=>`<button type="button" class="row" data-g="${i}"><b>${esc(x.name||x.code)}</b><span>${esc(x.code)} · ${esc(x.comp||'')}${x.spec?' · '+esc(x.spec):''}</span></button>`).join('')}</div>`:'<p class="mute">같은 고시가의 다른 품목이 없습니다.</p>');
+  gb.querySelectorAll('[data-g]').forEach(b=>b.onclick=()=>{gb.querySelectorAll('[data-g]').forEach(x=>x.setAttribute('aria-pressed','false'));b.setAttribute('aria-pressed','true');showCode(same[+b.dataset.g],false)});
+  gb.scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+
+/* ---------- 마진 계산 ---------- */
+function calc(){
+  const buy=+$('buy').value||0,sell=+$('sell').value||0,q=+$('qty').value||0,cr=+$('credit').value||0,r=Math.max(0,+$('rate').value||0)/100;
+  $('basis').textContent=`월 매출 × 연 ${(r*100).toLocaleString('ko-KR',{maximumFractionDigits:2})}% ÷ 12 × 여신 ${cr}개월`;
+  const ok=$('buy').value!==''&&$('sell').value!=='';
+  const S=sell*q,G=(sell-buy)*q,I=S*r/12*cr,N=G-I;
+  const set=(id,v,neg)=>{$(id).textContent=ok?v:'–';$(id).classList.toggle('neg',ok&&!!neg)};
+  set('net',won(N),N<0);set('unit',won(sell-buy),sell<buy);set('gross',won(G),G<0);set('int',won(I));set('sales',won(S));
+  set('gRate',sell?pct((sell-buy)/sell):'–',sell<buy);set('nRate',S?pct(N/S):'–',N<0);
+}
+['buy','sell','qty','credit','rate'].forEach(i=>$(i).addEventListener('input',calc));
+$('rate').addEventListener('input',()=>{try{localStorage.setItem('mm-rate',$('rate').value)}catch(e){}});
+try{const r=localStorage.getItem('mm-rate');if(r)$('rate').value=r}catch(e){}
+calc();
+}
+</script>
+</body>
+</html>
