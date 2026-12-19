@@ -21,7 +21,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: 공공데이터 받기 (화면만 고친 경우엔 이전 데이터 재사용)
         env:
