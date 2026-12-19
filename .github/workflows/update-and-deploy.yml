@@ -2,8 +2,16 @@ name: 데이터 갱신 및 배포
 
 on:
   schedule:
-    - cron: '0 18 * * 0'   # 매주 월요일 새벽 3시(한국 시간)
-  workflow_dispatch:        # Actions 탭에서 직접 실행
+    - cron: '0 18 * * 0'   # 매주 월요일 새벽 3시(한국): 식약처·UDI·심평원 전체 갱신
+    - cron: '0 18 * * 1-6' # 그 외 매일 새벽 3시(한국): 심평원 급여 정보 이어 받기
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'full = 전체 갱신 / hira = 심평원만 이어 받기'
+        required: true
+        default: 'full'
+        type: choice
+        options: [full, hira]
   push:
     branches: [main]
     paths: ['public/**', 'firebase.json']
@@ -23,11 +31,12 @@ jobs:
         with:
           node-version: 22
 
-      - name: 공공데이터 받기 (화면만 고친 경우엔 이전 데이터 재사용)
+      - name: 공공데이터 받기
         env:
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
           SITE_URL: https://${{ secrets.FIREBASE_PROJECT_ID }}.web.app
           REUSE_ONLY: ${{ github.event_name == 'push' && '1' || '0' }}
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event.schedule == '0 18 * * 1-6' && 'hira' || 'full') }}
         run: node scripts/sync.mjs
 
       - name: Firebase Hosting에 배포
