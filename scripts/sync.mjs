@@ -73,7 +73,7 @@ async function call(url, params) {
   let last;
   for (let t = 0; t < 5; t++) {
     try {
-      const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 40e3);
+      const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 25e3);
       let r, text;
       try { r = await fetch(url + '?' + qs, { signal: ac.signal }); text = await r.text(); } finally { clearTimeout(tm); }
       calls++;
@@ -151,13 +151,14 @@ async function syncCatalog() {
 
 // ---------- 2. 심평원 치료재료 급여·비급여 목록 (전체) ----------
 function mapHira(it) {
-  const gubun = Object.values(it).map(String).find((v) => /^(급여|비급여|선별|삭제|급여중지|행위료|등재)/.test(v.trim())) || '';
-  const pkey = Object.keys(it).find((k) => /amt|prc|pric|uplmt|upr/i.test(k) && /\d/.test(it[k]));
-  const price = pkey ? +String(it[pkey]).replace(/[^\d.]/g, '') : 0;
-  const gcd = valOf(it, /^(pay|insr|gubun|bnft)/i);
-  const gb = gubun || (/^(1|Y|01)$/i.test(gcd) ? '급여' : /^(2|N|02)$/i.test(gcd) ? '비급여' : price > 0 ? '급여' : '');
-  const code = (valOf(it, /^mcat|mtrl.*cd/i) || '').toUpperCase();
-  return [code, valOf(it, /itm.*nm|item.*nm|prd.*nm/i), valOf(it, /mnf|imp|entp|cmpn|bsn/i), gb, price || 0, valOf(it, /mdiv|mid.*cd|mcls/i), valOf(it, /stnd|spec|std|gyu/i), valOf(it, /unit/i)];
+  const g = (k) => String(it[k] ?? '').trim();
+  const priceRaw = g('mxUnprc') || (() => { const k = Object.keys(it).find((k) => /amt|prc|pric|uplmt|upr/i.test(k) && /\d/.test(it[k])); return k ? String(it[k]) : ''; })();
+  const price = +String(priceRaw).replace(/[^\d.]/g, '') || 0;
+  let gb = g('payTpNm');
+  if (!gb) { gb = Object.values(it).map(String).find((v) => /^(급여|비급여|선별|삭제|급여중지|행위료|등재)/.test(v.trim())) || (price > 0 ? '급여' : ''); }
+  const code = (g('mcatCd') || valOf(it, /^mcat|mtrl.*cd/i)).toUpperCase();
+  const comp = g('mnfEntpNm') || g('impEntpNm') || valOf(it, /mnf|imp|entp|cmpn|bsn/i);
+  return [code, g('itmNm') || valOf(it, /itm.*nm|item.*nm|prd.*nm/i), comp, gb, price, g('mdivCd') || valOf(it, /mdiv|mid.*cd|mcls/i), g('nomNm') || valOf(it, /stnd|spec|std|gyu/i), g('unit'), '', '', g('mdivCdNm'), g('ldivCdNm'), g('impEntpNm')];
 }
 async function syncHira(udi, prev) {
   const base = API_BASE + '/B551182/mcatInfoService1.2/';
@@ -169,7 +170,8 @@ async function syncHira(udi, prev) {
   const keyName = 'serviceKey' in d.probe ? 'serviceKey' : 'ServiceKey';
   const api = { url: d.url, extra: d.probe._type ? { _type: 'json' } : {} };
   const map = new Map();
-  const put = (it) => { const r = mapHira(it); if (r[0]) { r.push(new Date().toISOString().slice(0, 10)); map.set(r[0], r); } };
+  const today = new Date().toISOString().slice(0, 10);
+  const put = (it) => { const r = mapHira(it); if (r[0]) { r[8] = today; map.set(r[0], r); } };
   // 이전에 받아 둔 결과를 먼저 채워 둡니다 (이번에 다시 받으면 덮어씀)
   const prevRows = prev?.rows || [];
   for (const r of prevRows) map.set(r[0], r);
@@ -202,18 +204,50 @@ async function syncHira(udi, prev) {
     log(`  앞자리 검색은 안 됩니다 (${pre}: ${t.total}건)`);
   } catch (e) { if (e.fatal) throw e; log('  앞자리 검색 시험 실패:', e.message); }
 
-  // (3) 코드별 조회: 처음 보는 코드 → 오래된 코드 순, 한 번에 최대 HIRA_MAX_CALLS개
+  // (3) 분류(대분류·중분류)로 묶어 받기가 되는지 시험
+  const s0 = sample.items[0] || {};
+  const groupKeys = ['ldivCd', 'mdivCd', 'ldgrpCd'].filter((k) => s0[k]);
+  for (const gk of groupKeys) {
+    try {
+      const t = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 50, ...api.extra, [gk]: s0[gk] });
+      const ok = t.total > 1 && t.items.length > 1 && t.items.every((it) => String(it[gk]) === String(s0[gk]));
+      log(`  ${gk}=${s0[gk]} 묶음 검색: ${ok ? '됩니다' : '안 됩니다'} (${t.total}건)`);
+      if (!ok) continue;
+      // 아직 모르는 코드 하나를 찾아 그 분류를 알아낸 뒤, 그 분류 전체를 받기
+      const seenGroups = new Set(); let calls0 = 0;
+      const isNew = (c) => map.get(c)?.[8] === today;
+      for (const c of codes) {
+        if (isNew(c)) continue;
+        if (timeLeft() < 10 * 60e3 || calls0 > 9000) break;
+        try {
+          const one = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 10, ...api.extra, mcatCd: c }); calls0++;
+          const it = one.items.find((x) => mapHira(x)[0] === c) || one.items[0];
+          if (!it) { map.set(c, [c, '', '', '', 0, '', '', '', today, 'none', '', '', '']); continue; }
+          put(it);
+          const gv = String(it[gk] ?? ''); if (!gv || seenGroups.has(gv)) continue; seenGroups.add(gv);
+          const r2 = await pullAll(api, keyName, { [gk]: gv }, gk + '=' + gv, 1); calls0 += Math.ceil(r2.total / 100) || 1;
+          r2.items.forEach(put);
+          if (seenGroups.size % 20 === 0) log(`    묶음 ${seenGroups.size}개 · 확인된 코드 ${codes.filter(isNew).length}/${codes.length} · 호출 ${calls0}`);
+        } catch (e) { if (e.fatal) throw e; }
+      }
+      const fresh = () => codes.filter((c) => !isNew(c));
+      log(`  묶음 조회 끝: 묶음 ${seenGroups.size}개, 남은 코드 ${fresh().length}개`);
+      return done();
+    } catch (e) { if (e.fatal) throw e; log(`  ${gk} 묶음 검색 실패:`, e.message); }
+  }
+
+  // (4) 코드별 조회: 처음 보는 코드 → 오래된 코드 순, 한 번에 최대 HIRA_MAX_CALLS개
   const MAX = +(process.env.HIRA_MAX_CALLS || 8000);
   const age = (c) => (map.get(c)?.[8] || '0000');
   const order = [...codes.filter((c) => !before.has(c)), ...codes.filter((c) => before.has(c)).sort((a, b) => age(a).localeCompare(age(b)))].slice(0, MAX);
   log(`  코드별 조회 ${order.length}개 (새 코드 ${codes.filter((c) => !before.has(c)).length}개)`);
   let n = 0, miss = 0;
-  await pmap(order, 4, async (c) => {
+  await pmap(order, 2, async (c) => {
     if (timeLeft() < 8 * 60e3) return;
     try {
       const t = await call(api.url, { [keyName]: KEY, pageNo: 1, numOfRows: 10, ...api.extra, mcatCd: c });
       const it = t.items.find((x) => mapHira(x)[0] === c) || t.items[0];
-      if (it) put(it); else { miss++; map.set(c, [c, '', '', '', 0, '', '', '', new Date().toISOString().slice(0, 10), 'none']); }
+      if (it) put(it); else { miss++; map.set(c, [c, '', '', '', 0, '', '', '', today, 'none', '', '', '']); }
     } catch (e) { if (e.fatal) throw e; }
     if (++n % 500 === 0) log(`    ${n}/${order.length}`);
   });
@@ -224,7 +258,7 @@ async function syncHira(udi, prev) {
     const rows = [...map.values()];
     if (rows.filter((x) => x[3]).length < 50) throw new Error(`심평원 치료재료가 ${rows.length}건뿐입니다`);
     log(`  심평원: ${rows.length}개 코드 보유 (UDI 코드 중 ${codes0().filter((c) => map.has(c)).length}/${codes0().length})`);
-    return { at: new Date().toISOString(), cols: ['code', 'name', 'comp', 'gubun', 'price', 'mdiv', 'spec', 'unit', 'checked', 'flag'], rows, total: codes0().length };
+    return { at: new Date().toISOString(), cols: ['code', 'name', 'comp', 'gubun', 'price', 'mdiv', 'spec', 'unit', 'checked', 'flag', 'mdivNm', 'ldivNm', 'imp'], rows, total: codes0().length };
   }
   function codes0() { return [...new Set(Object.values(udi?.map || {}).flat().map((x) => x[1]).filter(Boolean))]; }
 }
